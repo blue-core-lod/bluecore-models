@@ -43,8 +43,14 @@ def _saves(case: PolicyCase, pg_session, monkeypatch) -> list[tuple[Counter, Cou
     compared: list[tuple[Counter, Counter]] = []
     init, save = BluecoreGraph.__init__, BluecoreGraph.save
 
-    def recording_init(self, graph, namespace="https://bcld.info/", source=None):
-        init(self, graph, namespace, source)
+    def recording_init(
+        self,
+        graph,
+        namespace="https://bcld.info/",
+        source=None,
+        record_derived_from=True,
+    ):
+        init(self, graph, namespace, source, record_derived_from)
         self._payload = (graph, namespace, source)
 
     def predicting_save(self, *args, **kwargs):
