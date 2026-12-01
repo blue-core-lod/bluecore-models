@@ -4,8 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from bluecore_models.models import Profile, ProfileRelation
-
-SINOPIA = "http://sinopia.io/vocabulary/"
+from bluecore_models.namespaces import SINOPIA
 
 BASE = "https://bcld.info/profiles"
 

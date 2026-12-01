@@ -16,7 +16,22 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from bluecore_models.models.base import Base
+from bluecore_models.namespaces import SINOPIA
 from bluecore_models.utils.graph import framed_for_storage, validate_jsonld
+
+HAS_RESOURCE_TEMPLATE = str(SINOPIA.hasResourceTemplate)
+
+
+def template_ref(data: Any) -> Any:
+    """The template a Hub, Work, or Instance was made with: hasResourceTemplate's @id.
+
+    Framing stores every property as a list, so the value is always at
+    data[HAS_RESOURCE_TEMPLATE][0]["@id"]. The template_ref indexes on
+    resource_base and versions are built on this expression, and Postgres only
+    uses an expression index for a query that spells it identically, so query
+    with this function rather than restating the path.
+    """
+    return data[HAS_RESOURCE_TEMPLATE][0]["@id"].astext
 
 
 class ResourceBase(Base):
@@ -115,6 +130,16 @@ class ResourceBase(Base):
         ),
         Index("index_resource_base_on_uuid", uuid),
         Index("type_idx", type),
+        # Finds the Hubs, Works, and Instances made with a profile, plain or by version,
+        # so deleting a profile need not scan every record. text_pattern_ops lets
+        # the btree serve the version-prefix LIKE as well as equality. Partial,
+        # since only records name a template.
+        Index(
+            "index_resource_base_on_template_ref",
+            template_ref(data).label("template_ref"),
+            postgresql_ops={"template_ref": "text_pattern_ops"},
+            postgresql_where=template_ref(data).isnot(None),
+        ),
     )
 
 

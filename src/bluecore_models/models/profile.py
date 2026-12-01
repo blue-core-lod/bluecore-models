@@ -2,7 +2,6 @@ import logging
 from copy import deepcopy
 from typing import Any, ClassVar
 
-from rdflib import URIRef
 from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
@@ -24,17 +23,17 @@ from sqlalchemy.orm import (
 
 from bluecore_models.models.base import Base
 from bluecore_models.models.resource import ResourceBase
+from bluecore_models.namespaces import SINOPIA
 from bluecore_models.utils.db import add_version
 from bluecore_models.utils.graph import load_jsonld
 
 logger = logging.getLogger(__name__)
 
-SINOPIA = "http://sinopia.io/vocabulary/"
 
 # Sinopia's vocabulary, not ours: a profile names the profiles it nests with
 # sinopia:hasResourceTemplateId. The predicate says "template" because that is
 # what Sinopia calls these; everything on our side of the line says profile.
-HAS_RESOURCE_TEMPLATE_ID = URIRef(f"{SINOPIA}hasResourceTemplateId")
+HAS_RESOURCE_TEMPLATE_ID = SINOPIA.hasResourceTemplateId
 
 
 def _names_a_remote_context(data: Any) -> bool:
