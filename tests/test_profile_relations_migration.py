@@ -15,7 +15,8 @@ from alembic.config import Config
 from pytest_mock_resources import create_postgres_fixture
 from sqlalchemy import text
 
-SINOPIA = "http://sinopia.io/vocabulary/"
+from bluecore_models.namespaces import SINOPIA
+
 HAS_RESOURCE_TEMPLATE = f"{SINOPIA}hasResourceTemplate"
 
 BEFORE = "20260916"

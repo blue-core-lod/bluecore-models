@@ -16,9 +16,10 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from bluecore_models.models.base import Base
+from bluecore_models.namespaces import SINOPIA
 from bluecore_models.utils.graph import framed_for_storage, validate_jsonld
 
-HAS_RESOURCE_TEMPLATE = "http://sinopia.io/vocabulary/hasResourceTemplate"
+HAS_RESOURCE_TEMPLATE = str(SINOPIA.hasResourceTemplate)
 
 
 def template_ref(data: Any) -> Any:
