@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from bluecore_models.models.base import Base
-from bluecore_models.models.resource import ResourceBase
+from bluecore_models.models.resource import ResourceBase, template_ref
 
 CURRENT_USER_ID: ContextVar[str | None] = ContextVar("current_user_id", default=None)
 CURRENT_USERNAME: ContextVar[str | None] = ContextVar("current_username", default=None)
@@ -59,3 +59,17 @@ class Version(Base):
             or "unknown"
         )
         return f"<Version at {self.created_at} by {who} for {self.resource.uri}>"
+
+
+# Finds the versions of Hubs, Works, and Instances made with a profile, so
+# deleting a profile can count a record's history without scanning every version.
+# The same expression, opclass and predicate as index_resource_base_on_template_ref.
+#
+# Declared out here because __table_args__ comes before the data column in the
+# class body, so the column does not exist yet when it is evaluated.
+Index(
+    "index_versions_on_template_ref",
+    template_ref(Version.__table__.c.data).label("template_ref"),
+    postgresql_ops={"template_ref": "text_pattern_ops"},
+    postgresql_where=template_ref(Version.__table__.c.data).isnot(None),
+)
