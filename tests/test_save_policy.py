@@ -1,4 +1,5 @@
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -9,10 +10,11 @@ from sqlalchemy.orm import sessionmaker
 
 from bluecore_models.bluecore_graph import (
     Action,
-    BluecoreGraph,
     Citation,
     Kind,
+    Resolution,
     Role,
+    SavePlan,
 )
 from bluecore_models.bluecore_graph.policy import _admin_nodes, _citation
 
@@ -160,7 +162,31 @@ def test_policy_answer(case: PolicyCase):
     assert case.check() == case.answer
 
 
-def _agrees(case: PolicyCase, answer: Answer, last: BluecoreGraph) -> bool:
+@dataclass
+class _Save:
+    """What a save planned, and what its last attempt resolved."""
+
+    plan: SavePlan
+    resolution: Resolution
+
+    @property
+    def graph(self):
+        return self.resolution.graph
+
+    @property
+    def _entries(self):
+        return self.resolution.entries
+
+    @property
+    def _actions(self):
+        return self.resolution.actions
+
+    @property
+    def _roles(self):
+        return self.plan.roles
+
+
+def _agrees(case: PolicyCase, answer: Answer, last: _Save) -> bool:
     """
     Whether the last real save of a case decided what answer says: for a
     citation, of every uri its Works and Instances cite through the case's
@@ -195,16 +221,23 @@ def _agrees(case: PolicyCase, answer: Answer, last: BluecoreGraph) -> bool:
     return bool(actions) and all(a == action for a in actions)
 
 
-def _last_save(case: PolicyCase, pg_session, monkeypatch) -> BluecoreGraph:
-    """Run the case and return the BluecoreGraph its last save used."""
-    saved: list[BluecoreGraph] = []
-    save = BluecoreGraph.save
+def _last_save(case: PolicyCase, pg_session, monkeypatch) -> _Save:
+    """
+    Run the case and return its last save, whether through BluecoreGraph.save
+    or a SavePlan applied directly, and whether or not it committed.
+    """
+    saved: list[_Save] = []
+    apply = SavePlan.apply
 
-    def recording_save(self, *args, **kwargs):
-        saved.append(self)
-        return save(self, *args, **kwargs)
+    def recording_apply(self, session_maker, *args, on_attempt=None, **kwargs):
+        def record(resolution: Resolution) -> None:
+            saved.append(_Save(self, resolution))
+            if on_attempt is not None:
+                on_attempt(resolution)
 
-    monkeypatch.setattr(BluecoreGraph, "save", recording_save)
+        return apply(self, session_maker, *args, on_attempt=record, **kwargs)
+
+    monkeypatch.setattr(SavePlan, "apply", recording_apply)
     case.run(pg_session)
     return saved[-1]
 
