@@ -239,6 +239,7 @@ def _last_save(case: PolicyCase, pg_session, monkeypatch) -> _Save:
 
     monkeypatch.setattr(SavePlan, "apply", recording_apply)
     case.run(pg_session)
+    assert saved, f"{case.id} never got as far as applying a SavePlan"
     return saved[-1]
 
 
