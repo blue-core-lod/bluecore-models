@@ -79,10 +79,13 @@ class Ingest:
     """
     A save that names no kind, as the record loader's do: every resource is
     authoritative, except that update_others=False makes Other Resources
-    references (created if absent, never overwritten).
+    references (created if absent, never overwritten). replace=True overwrites
+    a Hub, Work or Instance the ingest matches with the incoming description,
+    where an ingest would otherwise keep the stored one (see _action).
     """
 
     update_others: bool
+    replace: bool = False
 
     def is_primary(self, kind: Kind) -> bool:
         return kind != Kind.OTHER or self.update_others
@@ -258,7 +261,9 @@ def _action(entry: Entry, existing: Stored | None, mode: Mode) -> Action:
     add and would wipe out whatever has been edited since. That's a resource
     minted from an external URI; one that arrives with its Bluecore URI (a
     Marva or API save) is ours, so it writes. A stored stub is only a
-    placeholder, so a real description always replaces it.
+    placeholder, so a real description always replaces it. An ingest asked to
+    replace (a MARC load correcting what it loaded) writes over what we hold,
+    edits included; the versions keep what it replaced.
     """
     if existing is None:
         return Action.INSERT
@@ -267,6 +272,7 @@ def _action(entry: Entry, existing: Stored | None, mode: Mode) -> Action:
     if (
         entry.kind != Kind.OTHER
         and isinstance(mode, Ingest)
+        and not mode.replace
         and entry.minted
         and not _stored_is_stub(existing)
     ):

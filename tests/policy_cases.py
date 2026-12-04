@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 import psycopg.errors
 import pytest
-from rdflib import BNode, Graph, URIRef
+from rdflib import BNode, Graph, Namespace, URIRef
 from rdflib import Literal as RdfLiteral
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -36,6 +36,7 @@ from bluecore_models.bluecore_graph import (
     Kind,
     Mode,
     Role,
+    SavePlan,
     Write,
     save_graph,
 )
@@ -182,6 +183,7 @@ STUB = {"adminMetadata": [{"status": {"@id": str(STUB_STATUS)}}]}
 ANY: dict[str, Any] = {}
 
 INGEST = Ingest(update_others=True)
+REPLACE = Ingest(update_others=True, replace=True)
 
 
 def resource_answer(
@@ -389,6 +391,48 @@ def _ingest_described_reingest_kept(session_maker: sessionmaker) -> None:
         data = _work_data(session, uri)
         assert "Cataloger Edit" in data
         assert "REINGESTED 1" not in data
+
+
+def _replace(session_maker: sessionmaker, g: Graph) -> None:
+    """Save g as an ingest that replaces what it matches, as a MARC load can."""
+    SavePlan.from_graph(g, Namespace("https://bcld.info/"), REPLACE).apply(
+        session_maker
+    )
+
+
+def _ingest_replace_described_replaced(session_maker: sessionmaker) -> None:
+    source = ext_uri("works")
+    out = save_graph(session_maker, _record(source, "FIRST LOAD"))
+    uri = minted(out, source)
+
+    with session_maker() as session:
+        edited = dict(row(session, Work, uri).data)
+    edited["title"] = {"@type": "Title", "mainTitle": "Cataloger Edit"}
+    save_graph(session_maker, load_jsonld(edited), primary_class=BF.Work)
+
+    _replace(session_maker, _record(source, "CORRECTED"))
+
+    with session_maker() as session:
+        data = _work_data(session, uri)
+        assert "CORRECTED" in data
+        assert "Cataloger Edit" not in data
+        assert session.query(Work).where(Work.uri == uri).count() == 1
+        # what it replaced is still in the resource's history
+        versions = row(session, Work, uri).versions
+        assert any("Cataloger Edit" in json.dumps(v.data) for v in versions)
+
+
+def _ingest_replace_stub_held_kept(session_maker: sessionmaker) -> None:
+    source = ext_uri("works")
+    out = save_graph(session_maker, _record(source, "Full Description"))
+    uri = minted(out, source)
+    with session_maker() as session:
+        before = _work_data(session, uri)
+
+    _replace(session_maker, _record(ext_uri("works"), "Other", stub=source))
+
+    with session_maker() as session:
+        assert _work_data(session, uri) == before
 
 
 def _ingest_stub_new_inserted_incomplete(session_maker: sessionmaker) -> None:
@@ -743,10 +787,17 @@ def _check_described(stored: dict[str, Any] | None, bluecore: bool = False) -> A
     )
 
 
-def _check_stub(stored: dict[str, Any] | None) -> Answer:
+def _check_replace_described(stored: dict[str, Any] | None) -> Answer:
+    source = ext_uri("works")
+    return resource_answer(
+        _record(source, "Described"), REPLACE, source, Kind.WORK, stored
+    )
+
+
+def _check_stub(stored: dict[str, Any] | None, mode: Mode = INGEST) -> Answer:
     stub = ext_uri("works")
     g = _record(ext_uri("works"), "Points At A Stub", stub=stub)
-    return resource_answer(g, INGEST, stub, Kind.WORK, stored)
+    return resource_answer(g, mode, stub, Kind.WORK, stored)
 
 
 def _check_no_admin_metadata() -> Answer:
@@ -896,6 +947,20 @@ CASES.extend(
             follow_up="LC overlay policy",
         ),
         _case(
+            "ingest-replace-described-held-and-edited",
+            "R2",
+            "A bulk load that replaces what it matches brings a described resource we hold in full, and a cataloger has edited it",
+            "The stored description is replaced by the incoming one, under the same URI",
+            "A MARC load set to replace sends a record again after you've "
+            "edited it: its description replaces yours, which is kept only "
+            "in the resource's versions.",
+            _ingest_replace_described_replaced,
+            answer=(Kind.WORK, Role.PRIMARY, Action.UPDATE),
+            check=lambda: _check_replace_described(FULL),
+            decision="chosen",
+            follow_up=None,
+        ),
+        _case(
             "ingest-stub-new",
             "R3",
             "A record points at a resource it doesn't describe, and we don't hold it",
@@ -917,6 +982,19 @@ CASES.extend(
             _ingest_stub_held_kept,
             answer=(Kind.WORK, Role.STUB, Action.KEEP),
             check=lambda: _check_stub(FULL),
+        ),
+        _case(
+            "ingest-replace-stub-held",
+            "R3",
+            "A bulk load that replaces what it matches points at a resource it doesn't describe, and we hold a full description",
+            "The stored description is left exactly as it was",
+            "A record that only mentions a resource never replaces it, even "
+            "in a load set to replace.",
+            _ingest_replace_stub_held_kept,
+            answer=(Kind.WORK, Role.STUB, Action.KEEP),
+            check=lambda: _check_stub(FULL, REPLACE),
+            decision="chosen",
+            follow_up=None,
         ),
         _case(
             "ingest-stub-held-with-links",
