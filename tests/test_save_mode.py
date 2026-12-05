@@ -29,6 +29,11 @@ def test_ingest_is_primary():
     assert [k for k in Kind if not Ingest(False).is_primary(k)] == [Kind.OTHER]
 
 
+def test_ingest_does_not_replace_by_default():
+    assert not Ingest(update_others=True).replace
+    assert Ingest(update_others=True, replace=True).replace
+
+
 def test_write_is_primary_only_for_its_kind():
     assert [k for k in Kind if Write(Kind.WORK).is_primary(k)] == [Kind.WORK]
     assert not any(Write(None).is_primary(k) for k in Kind)

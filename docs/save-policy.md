@@ -68,6 +68,16 @@ Decision: *inherited*, LC overlay policy.
 
 In the code: `Kind.WORK`, `Role.PRIMARY`, `Action.KEEP`.
 
+### ingest-replace-described-held-and-edited
+
+**A bulk load that replaces what it matches brings a described resource we hold in full, and a cataloger has edited it.** A MARC load set to replace sends a record again after you've edited it: its description replaces yours, which is kept only in the resource's versions.
+
+Today: the stored description is replaced by the incoming one, under the same URI.
+
+Decision: *chosen*.
+
+In the code: `Kind.WORK`, `Role.PRIMARY`, `Action.UPDATE`.
+
 ## R3: ingest / URI resource without adminMetadata, when the record uses adminMetadata at all
 
 ### ingest-stub-new
@@ -87,6 +97,16 @@ In the code: `Kind.WORK`, `Role.STUB`, `Action.INSERT`.
 Today: the stored description is left exactly as it was.
 
 Decision: *inherited*, review before the dev reload (#221).
+
+In the code: `Kind.WORK`, `Role.STUB`, `Action.KEEP`.
+
+### ingest-replace-stub-held
+
+**A bulk load that replaces what it matches points at a resource it doesn't describe, and we hold a full description.** A record that only mentions a resource never replaces it, even in a load set to replace.
+
+Today: the stored description is left exactly as it was.
+
+Decision: *chosen*.
 
 In the code: `Kind.WORK`, `Role.STUB`, `Action.KEEP`.
 

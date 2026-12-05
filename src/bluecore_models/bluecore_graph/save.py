@@ -139,6 +139,11 @@ def save_graph(
     description. When primary_class is None (e.g. the bulk loader) every resource
     is authoritative, preserving the original behavior.
 
+    Even then, a Hub, Work or Instance found through bf:derivedFrom keeps what
+    Blue Core holds for it. To overwrite it with the incoming description, as a
+    MARC load correcting what it loaded does, build a SavePlan in
+    Ingest(replace=True) mode and apply it: this function doesn't offer that.
+
     update_other_resources only applies when primary_class is None: set it False
     to treat Other Resources as references (create-if-absent, never overwrite)
     even on the bulk path. Batch loading of Works/Instances references many shared
@@ -1588,6 +1593,9 @@ class BluecoreGraph:
 
         A BluecoreGraph saves once, whether or not that save succeeds. To save
         the same graph again, make a new BluecoreGraph from it.
+
+        It never saves in Ingest(replace=True) mode: a caller that wants to
+        replace what it matches builds that SavePlan and applies it.
         """
 
         def log_retry(retry_state) -> None:
