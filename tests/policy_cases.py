@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 import psycopg.errors
 import pytest
-from rdflib import BNode, Graph, Namespace, URIRef
+from rdflib import BNode, Graph, URIRef
 from rdflib import Literal as RdfLiteral
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -36,7 +36,6 @@ from bluecore_models.bluecore_graph import (
     Kind,
     Mode,
     Role,
-    SavePlan,
     Write,
     save_graph,
 )
@@ -395,9 +394,7 @@ def _ingest_described_reingest_kept(session_maker: sessionmaker) -> None:
 
 def _replace(session_maker: sessionmaker, g: Graph) -> None:
     """Save g as an ingest that replaces what it matches, as a MARC load can."""
-    SavePlan.from_graph(g, Namespace("https://bcld.info/"), REPLACE).apply(
-        session_maker
-    )
+    save_graph(session_maker, g, replace=True)
 
 
 def _ingest_replace_described_replaced(session_maker: sessionmaker) -> None:
