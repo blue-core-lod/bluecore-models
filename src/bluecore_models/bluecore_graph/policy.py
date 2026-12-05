@@ -14,6 +14,11 @@ from rdflib import BNode, Graph, IdentifiedNode, Node, URIRef
 from bluecore_models.models import OtherResource
 from bluecore_models.namespaces import BF, BFLC, MADS, RDF
 
+
+class BluecoreGraphError(Exception):
+    """Raised for BluecoreGraph errors that aren't a type mismatch."""
+
+
 # Recorded as the status of a resource we only have a stub of, so a placeholder
 # isn't taken for a real description. mstatus/incmp is "incomplete".
 #
@@ -109,15 +114,24 @@ class Write:
 Mode = Ingest | Write
 
 
-def _mode(primary_class: object, update_other_resources: bool) -> Mode:
+def _mode(
+    primary_class: object, update_other_resources: bool, replace: bool = False
+) -> Mode:
     """
-    The mode of a save, from save()'s primary_class and update_other_resources.
-    This is the only place primary_class is interpreted. It is compared, never
-    converted: a str equal to a class URI is no kind, as a URIRef never equals a
-    str.
+    The mode of a save, from save()'s primary_class, update_other_resources and
+    replace. This is the only place primary_class is interpreted. It is
+    compared, never converted: a str equal to a class URI is no kind, as a
+    URIRef never equals a str. Like update_other_resources, replace only
+    applies to an ingest, but asking a write to replace is refused rather than
+    ignored: ignoring it would drop the correction asked for.
     """
     if primary_class is None:
-        return Ingest(update_others=update_other_resources)
+        return Ingest(update_others=update_other_resources, replace=replace)
+    if replace:
+        raise BluecoreGraphError(
+            f"only an ingest can replace, and primary_class {primary_class} "
+            "makes this save a write"
+        )
     if primary_class == OtherResource:
         return Write(Kind.OTHER)
     for kind in (Kind.HUB, Kind.WORK, Kind.INSTANCE):
