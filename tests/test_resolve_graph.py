@@ -164,6 +164,18 @@ def test_a_write_cannot_replace(call, pg_session):
     assert _table_counts(pg_session) == before
 
 
+def test_a_refused_save_leaves_the_bluecore_graph_able_to_save(pg_session):
+    bg = BluecoreGraph(_record_with_stub())
+    with pytest.raises(BluecoreGraphError, match="replace"):
+        bg.save(pg_session, primary_class=BF.Work, replace=True)
+    before = _table_counts(pg_session)
+
+    bg.save(pg_session)
+
+    assert _table_counts(pg_session)["resource_base"] > before["resource_base"]
+    assert set(bg.resolution.actions.values()) == {Action.INSERT}
+
+
 def test_mode_passes_replace_to_an_ingest():
     assert _mode(None, False, replace=True) == Ingest(update_others=False, replace=True)
     assert _mode(None, True) == Ingest(update_others=True)

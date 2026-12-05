@@ -1635,7 +1635,9 @@ class BluecoreGraph:
         thing on a fresh session up to max_attempts times.
 
         A BluecoreGraph saves once, whether or not that save succeeds. To save
-        the same graph again, make a new BluecoreGraph from it.
+        the same graph again, make a new BluecoreGraph from it. A call refused
+        for its arguments, such as replace with a primary_class, hasn't started
+        a save, so the BluecoreGraph can still save.
 
         primary_class, update_other_resources and replace are as for
         save_graph. resolution reads what the save did.
