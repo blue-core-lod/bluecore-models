@@ -18,6 +18,7 @@ from bluecore_models.bluecore_graph.policy import (
     RECORD_CLASSES,
     STUB_STATUS,
     Action,
+    BluecoreGraphError,
     Citation,
     Entry,
     Kind,
@@ -77,10 +78,6 @@ DEFAULT_DESC_LEVEL = URIRef("http://id.loc.gov/ontologies/bibframe-2-6-0/")
 HELD_LOOKUP_CHUNK = 5000
 
 
-class BluecoreGraphError(Exception):
-    """Raised for BluecoreGraph errors that aren't a type mismatch."""
-
-
 # (predicate, rdf:type) pairs identifying blank nodes that are stripped out of
 # a resource's graph before it is persisted to the database, e.g. removing
 # OCLC number identifiers that shouldn't be exposed.
@@ -124,6 +121,7 @@ def save_graph(
     primary_class=None,
     update_other_resources: bool = True,
     source: str | None = None,
+    replace: bool = False,
 ) -> Graph:
     """
     Use the supplied database sessionmaker to create a database session and
@@ -138,6 +136,12 @@ def save_graph(
     reference (even one carrying a display label) can't clobber an existing full
     description. When primary_class is None (e.g. the bulk loader) every resource
     is authoritative, preserving the original behavior.
+
+    Even then, a Hub, Work or Instance found through bf:derivedFrom keeps what
+    Blue Core holds for it, unless replace is set: then the incoming description
+    overwrites it, as a MARC load correcting what it loaded does, and its
+    versions keep what it replaced. replace only applies when primary_class is
+    None, and asking a write to replace is refused.
 
     update_other_resources only applies when primary_class is None: set it False
     to treat Other Resources as references (create-if-absent, never overwrite)
@@ -156,8 +160,39 @@ def save_graph(
         session_maker,
         primary_class=primary_class,
         update_other_resources=update_other_resources,
+        replace=replace,
     )
     return bg.graph
+
+
+def resolve_graph(
+    session_maker: sessionmaker,
+    graph: Graph,
+    namespace="https://bcld.info/",
+    primary_class=None,
+    update_other_resources: bool = True,
+    source: str | None = None,
+    replace: bool = False,
+) -> "Resolution":
+    """
+    What save_graph would do with the same arguments, without writing anything:
+    each resource's Bluecore URI, role and action, as a Resolution. It builds
+    its plan as a save does, and resolves it on a session it never commits.
+
+    It is what a save would do at that moment, not a promise:
+
+    - A save resolves again, so a new resource gets a different URI from the
+      one shown here, and a save that commits in between can change an action.
+    - Some payloads resolve cleanly and fail on insert, such as a Work citing a
+      stored Hub it doesn't type, or a URI typed both bf:Work and bf:Instance.
+    - UPDATE means the row would be rewritten from the payload, not that
+      anything in it would change.
+    - It doesn't say which links a save would add or remove.
+    """
+    bg = BluecoreGraph(graph, namespace, source=source)
+    return bg._resolve(
+        session_maker, _mode(primary_class, update_other_resources, replace)
+    )
 
 
 def _remove_triples_by_type(graph: Graph, predicate: URIRef, type_: URIRef) -> None:
@@ -560,9 +595,13 @@ class SavePlan(_GraphView):
     ) -> "SavePlan":
         """The plan for saving graph under mode."""
         plan = cls(graph, namespace, source)
-        plan.prepare(mode)
-        plan.normalise()
+        plan.ready(mode)
         return plan
+
+    def ready(self, mode: Mode) -> None:
+        """Decide the roles under mode, then normalise: ready to resolve."""
+        self.prepare(mode)
+        self.normalise()
 
     def normalise(self) -> None:
         """
@@ -1499,6 +1538,14 @@ class BluecoreGraph:
         return self._view().graph
 
     @property
+    def resolution(self) -> "Resolution | None":
+        """
+        What the last attempt to save resolved, and so wrote if it committed:
+        each resource's Bluecore URI, role and action. None before a save.
+        """
+        return self._resolution
+
+    @property
     def created_uri(self) -> URIRef | None:
         """
         The URI save() minted for the root it was creating, so a caller creating
@@ -1575,6 +1622,7 @@ class BluecoreGraph:
         max_attempts: int = SAVE_MAX_ATTEMPTS,
         primary_class=None,
         update_other_resources: bool = True,
+        replace: bool = False,
     ) -> None:
         """
         Persists the graph to the database using the supplied sqlalchemy
@@ -1587,25 +1635,31 @@ class BluecoreGraph:
         thing on a fresh session up to max_attempts times.
 
         A BluecoreGraph saves once, whether or not that save succeeds. To save
-        the same graph again, make a new BluecoreGraph from it.
+        the same graph again, make a new BluecoreGraph from it. A call refused
+        for its arguments, such as replace with a primary_class, hasn't started
+        a save, so the BluecoreGraph can still save.
+
+        primary_class, update_other_resources and replace are as for
+        save_graph. resolution reads what the save did.
         """
-
-        def log_retry(retry_state) -> None:
-            error = retry_state.outcome.exception()
-            logger.warning(
-                f"retrying graph save after {type(error.orig).__name__} "
-                f"(attempt {retry_state.attempt_number} of {max_attempts})"
-            )
-
         if self._saved:
             raise BluecoreGraphError(
                 "A BluecoreGraph saves once; make a new one to save the graph again"
             )
+        mode = _mode(primary_class, update_other_resources, replace)
         self._saved = True
-        mode = _mode(primary_class, update_other_resources)
-        self._prepare(mode)
-        self._plan.normalise()
+        self._plan.ready(mode)
         self._plan.apply(session_maker, max_attempts, on_attempt=self._attempted)
+
+    def _resolve(self, session_maker: sessionmaker, mode: Mode) -> "Resolution":
+        """
+        What save() would do under mode, without writing: resolve_graph's dry
+        run. The plan is readied as save() readies it, so the two agree.
+        Closing the session ends its transaction, which wrote nothing.
+        """
+        self._plan.ready(mode)
+        with session_maker() as session:
+            return self._plan.resolve(session)
 
     def _attempted(self, resolution: "Resolution") -> None:
         """Note an attempt to save, so that what it did can be read even if it fails."""

@@ -14,6 +14,11 @@ from rdflib import BNode, Graph, IdentifiedNode, Node, URIRef
 from bluecore_models.models import OtherResource
 from bluecore_models.namespaces import BF, BFLC, MADS, RDF
 
+
+class BluecoreGraphError(Exception):
+    """Raised for BluecoreGraph errors that aren't a type mismatch."""
+
+
 # Recorded as the status of a resource we only have a stub of, so a placeholder
 # isn't taken for a real description. mstatus/incmp is "incomplete".
 #
@@ -79,10 +84,13 @@ class Ingest:
     """
     A save that names no kind, as the record loader's do: every resource is
     authoritative, except that update_others=False makes Other Resources
-    references (created if absent, never overwritten).
+    references (created if absent, never overwritten). replace=True overwrites
+    a Hub, Work or Instance the ingest matches with the incoming description,
+    where an ingest would otherwise keep the stored one (see _action).
     """
 
     update_others: bool
+    replace: bool = False
 
     def is_primary(self, kind: Kind) -> bool:
         return kind != Kind.OTHER or self.update_others
@@ -106,15 +114,24 @@ class Write:
 Mode = Ingest | Write
 
 
-def _mode(primary_class: object, update_other_resources: bool) -> Mode:
+def _mode(
+    primary_class: object, update_other_resources: bool, replace: bool = False
+) -> Mode:
     """
-    The mode of a save, from save()'s primary_class and update_other_resources.
-    This is the only place primary_class is interpreted. It is compared, never
-    converted: a str equal to a class URI is no kind, as a URIRef never equals a
-    str.
+    The mode of a save, from save()'s primary_class, update_other_resources and
+    replace. This is the only place primary_class is interpreted. It is
+    compared, never converted: a str equal to a class URI is no kind, as a
+    URIRef never equals a str. Like update_other_resources, replace only
+    applies to an ingest, but asking a write to replace is refused rather than
+    ignored: ignoring it would drop the correction asked for.
     """
     if primary_class is None:
-        return Ingest(update_others=update_other_resources)
+        return Ingest(update_others=update_other_resources, replace=replace)
+    if replace:
+        raise BluecoreGraphError(
+            f"only an ingest can replace, and primary_class {primary_class} "
+            "makes this save a write"
+        )
     if primary_class == OtherResource:
         return Write(Kind.OTHER)
     for kind in (Kind.HUB, Kind.WORK, Kind.INSTANCE):
@@ -258,7 +275,9 @@ def _action(entry: Entry, existing: Stored | None, mode: Mode) -> Action:
     add and would wipe out whatever has been edited since. That's a resource
     minted from an external URI; one that arrives with its Bluecore URI (a
     Marva or API save) is ours, so it writes. A stored stub is only a
-    placeholder, so a real description always replaces it.
+    placeholder, so a real description always replaces it. An ingest asked to
+    replace (a MARC load correcting what it loaded) writes over what we hold,
+    edits included; the versions keep what it replaced.
     """
     if existing is None:
         return Action.INSERT
@@ -267,6 +286,7 @@ def _action(entry: Entry, existing: Stored | None, mode: Mode) -> Action:
     if (
         entry.kind != Kind.OTHER
         and isinstance(mode, Ingest)
+        and not mode.replace
         and entry.minted
         and not _stored_is_stub(existing)
     ):
