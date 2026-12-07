@@ -1,20 +1,31 @@
-"""Profile nesting: what a profile's data says, recorded as a real relation."""
+"""Profile nesting: what a profile's data says, recorded as a real relation.
+
+Profiles carry minted URIs (.../profiles/{uuid}), and a nesting reference names
+one stored version of a profile (.../profiles/{uuid}/version/{versions.id}) --
+the version_uri bluecore_api hands out. The name passed to add() is only the
+profile's sinopia:hasResourceId, there to make the tests read; it plays no part
+in resolution.
+"""
+
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from bluecore_models.models import Profile, ProfileRelation
+from bluecore_models.models import Profile, ProfileRelation, Version
+from bluecore_models.models.profile import resolve_ref, split_version_uri
 from bluecore_models.namespaces import SINOPIA
 
 BASE = "https://bcld.info/profiles"
 
 
-def uri(name: str) -> str:
-    return f"{BASE}/{name}"
+def mint() -> str:
+    """A profile URI in the shape bluecore_api mints."""
+    return f"{BASE}/{uuid4()}"
 
 
-def profile(name: str, nests: tuple[str, ...] = ()) -> list[dict]:
-    """Expanded JSON-LD for a Sinopia profile, optionally nesting others.
+def profile(name: str, at: str, nests: tuple[str, ...] = ()) -> list[dict]:
+    """Expanded JSON-LD for a Sinopia profile at URI `at`, optionally nesting others.
 
     Matches how Sinopia serializes these, and the two predicates differ: a
     profile's own id is a literal, while a reference to a nested profile is an
@@ -23,7 +34,7 @@ def profile(name: str, nests: tuple[str, ...] = ()) -> list[dict]:
     """
     doc: list[dict] = [
         {
-            "@id": uri(name),
+            "@id": at,
             "@type": [f"{SINOPIA}ResourceTemplate"],
             f"{SINOPIA}hasResourceId": [{"@value": name, "@language": "en"}],
         }
@@ -40,10 +51,30 @@ def profile(name: str, nests: tuple[str, ...] = ()) -> list[dict]:
 
 
 def add(session: Session, name: str, nests: tuple[str, ...] = ()) -> Profile:
-    saved = Profile(uri=uri(name), data=profile(name, nests))
+    at = mint()
+    saved = Profile(uri=at, data=profile(name, at, nests))
     session.add(saved)
     session.commit()
     return saved
+
+
+def edit(
+    session: Session, saved: Profile, name: str, nests: tuple[str, ...] = ()
+) -> None:
+    """Replace a profile's data, the way PUT /profiles/{uuid} does."""
+    saved.data = profile(name, saved.uri, nests)
+    session.commit()
+
+
+def version_uri(session: Session, saved: Profile) -> str:
+    """The URI of the profile's newest version, as bluecore_api builds it."""
+    version_id = session.scalars(
+        select(Version.id)
+        .where(Version.resource_id == saved.id)
+        .order_by(Version.created_at.desc())
+        .limit(1)
+    ).one()
+    return f"{saved.uri}/version/{version_id}"
 
 
 def delete_profile(session: Session, saved: Profile) -> None:
@@ -73,6 +104,16 @@ def edges(session: Session, parent: Profile) -> set[int]:
     )
 
 
+def test_split_version_uri():
+    at = mint()
+    assert split_version_uri(f"{at}/version/42") == (at, 42)
+    assert split_version_uri(at) == (at, None)
+    # Only a profile URI can carry a version; anything else is left whole.
+    work = "https://bcld.info/works/23db8603-1932-4c3f-968c-ae584ef1b4bb/version/1"
+    assert split_version_uri(work) == (work, None)
+    assert split_version_uri(f"{at}/version/") == (f"{at}/version/", None)
+
+
 def test_saving_a_parent_records_one_edge_per_reference(
     pg_session: sessionmaker[Session],
 ):
@@ -80,10 +121,23 @@ def test_saving_a_parent_records_one_edge_per_reference(
         child = add(session, "Note:General")
         other = add(session, "Note:Language")
         parent = add(
-            session, "Work:Map", nests=(uri("Note:General"), uri("Note:Language"))
+            session,
+            "Work:Map",
+            nests=(version_uri(session, child), version_uri(session, other)),
         )
 
         assert edges(session, parent) == {child.id, other.id}
+
+
+def test_a_plain_profile_uri_still_records_an_edge(
+    pg_session: sessionmaker[Session],
+):
+    """References written before versioned URIs existed keep resolving."""
+    with pg_session() as session:
+        child = add(session, "Note:Plain")
+        parent = add(session, "Work:Plain", nests=(child.uri,))
+
+        assert edges(session, parent) == {child.id}
 
 
 def test_parents_and_children_resolve_both_directions(
@@ -91,7 +145,9 @@ def test_parents_and_children_resolve_both_directions(
 ):
     with pg_session() as session:
         child = add(session, "Title:Parallel")
-        parent = add(session, "Instance:Monograph", nests=(uri("Title:Parallel"),))
+        parent = add(
+            session, "Instance:Monograph", nests=(version_uri(session, child),)
+        )
 
         assert [p.id for p in child.parents] == [parent.id]
         assert [c.id for c in parent.children] == [child.id]
@@ -103,17 +159,108 @@ def test_save_order_does_not_matter(pg_session: sessionmaker[Session]):
     """A parent saved before its child picks the edge up when the child lands.
 
     Nothing re-reads the parent, so this holds only because the parent is saved
-    again afterwards -- which is what a bulk ingest re-sync would do.
+    again afterwards -- which is what a bulk ingest re-sync would do. A version
+    id cannot be known before the child is stored, so the first save names a
+    version that does not exist yet.
     """
     with pg_session() as session:
-        parent = add(session, "Work:Text", nests=(uri("Agent:Only"),))
+        parent = add(session, "Work:Text", nests=(f"{mint()}/version/999999",))
         assert edges(session, parent) == set()
 
         child = add(session, "Agent:Only")
-        parent.data = profile("Work:Text", ("https://bcld.info/profiles/Agent:Only",))
-        session.commit()
+        edit(session, parent, "Work:Text", (version_uri(session, child),))
 
         assert edges(session, parent) == {child.id}
+
+
+def test_relinking_a_plain_reference_to_a_versioned_one_keeps_the_edge(
+    pg_session: sessionmaker[Session],
+):
+    """What LoadStageProfilesToDev's relink step does to every parent.
+
+    Before versioned references resolved, this save deleted the edge.
+    """
+    with pg_session() as session:
+        child = add(session, "Relinked:Child")
+        parent = add(session, "Relinked:Parent", nests=(child.uri,))
+        before = set(
+            session.scalars(
+                select(ProfileRelation.id).where(
+                    ProfileRelation.parent_profile_id == parent.id
+                )
+            )
+        )
+
+        edit(session, parent, "Relinked:Parent", (version_uri(session, child),))
+
+        after = set(
+            session.scalars(
+                select(ProfileRelation.id).where(
+                    ProfileRelation.parent_profile_id == parent.id
+                )
+            )
+        )
+        assert edges(session, parent) == {child.id}
+        # The same row: re-asserting a recorded edge is a no-op.
+        assert after == before
+
+
+def test_plain_and_versioned_references_to_one_child_record_one_edge(
+    pg_session: sessionmaker[Session],
+):
+    with pg_session() as session:
+        child = add(session, "Twice:Child")
+        parent = add(
+            session,
+            "Twice:Parent",
+            nests=(child.uri, version_uri(session, child)),
+        )
+
+        assert edges(session, parent) == {child.id}
+
+
+def test_an_older_version_still_nests_its_profile(
+    pg_session: sessionmaker[Session],
+):
+    """A parent pinned to a superseded version is still nesting that profile."""
+    with pg_session() as session:
+        child = add(session, "Pinned:Child")
+        pinned = version_uri(session, child)
+        edit(session, child, "Pinned:Child:Edited")
+        assert version_uri(session, child) != pinned
+
+        parent = add(session, "Pinned:Parent", nests=(pinned,))
+
+        assert edges(session, parent) == {child.id}
+
+
+def test_a_version_of_another_profile_records_no_edge(
+    pg_session: sessionmaker[Session],
+):
+    """versions.id is global, so the id has to belong to the profile named.
+
+    Otherwise any version id would resolve under any profile's URI.
+    """
+    with pg_session() as session:
+        child = add(session, "Wrong:Child")
+        other = add(session, "Wrong:Other")
+        _, other_version = split_version_uri(version_uri(session, other))
+        mismatched = f"{child.uri}/version/{other_version}"
+
+        parent = add(session, "Wrong:Parent", nests=(mismatched,))
+
+        assert edges(session, parent) == set()
+        assert resolve_ref(session, mismatched) is None
+
+
+def test_a_version_that_is_not_stored_records_no_edge(
+    pg_session: sessionmaker[Session],
+):
+    with pg_session() as session:
+        child = add(session, "Missing:Child")
+        parent = add(session, "Missing:Parent", nests=(f"{child.uri}/version/999999",))
+
+        assert edges(session, parent) == set()
 
 
 def test_a_profile_can_be_nested_by_several_parents(pg_session: sessionmaker[Session]):
@@ -123,9 +270,10 @@ def test_a_profile_can_be_nested_by_several_parents(pg_session: sessionmaker[Ses
     """
     with pg_session() as session:
         child = add(session, "Note:Shared")
-        first = add(session, "Work:One", nests=(uri("Note:Shared"),))
-        second = add(session, "Work:Two", nests=(uri("Note:Shared"),))
-        third = add(session, "Work:Three", nests=(uri("Note:Shared"),))
+        ref = version_uri(session, child)
+        first = add(session, "Work:One", nests=(ref,))
+        second = add(session, "Work:Two", nests=(ref,))
+        third = add(session, "Work:Three", nests=(ref,))
 
         assert {p.id for p in child.parents} == {first.id, second.id, third.id}
 
@@ -141,8 +289,9 @@ def test_a_profile_stays_nested_until_the_last_parent_goes(
     """
     with pg_session() as session:
         child = add(session, "Status:Only")
-        first = add(session, "Parent:One", nests=(uri("Status:Only"),))
-        second = add(session, "Parent:Two", nests=(uri("Status:Only"),))
+        ref = version_uri(session, child)
+        first = add(session, "Parent:One", nests=(ref,))
+        second = add(session, "Parent:Two", nests=(ref,))
 
         delete_profile(session, first)
         reloaded = session.get(Profile, child.id)
@@ -162,7 +311,7 @@ def test_deleting_a_child_removes_its_edges(pg_session: sessionmaker[Session]):
     """
     with pg_session() as session:
         child = add(session, "Doomed:Child")
-        parent = add(session, "Surviving:Parent", nests=(uri("Doomed:Child"),))
+        parent = add(session, "Surviving:Parent", nests=(version_uri(session, child),))
         assert edges(session, parent) == {child.id}
 
         delete_profile(session, child)
@@ -175,13 +324,15 @@ def test_editing_a_parent_adds_and_drops_edges(pg_session: sessionmaker[Session]
         kept = add(session, "Kept:Child")
         dropped = add(session, "Dropped:Child")
         added = add(session, "Added:Child")
+        kept_ref = version_uri(session, kept)
         parent = add(
-            session, "Mutable:Parent", nests=(uri("Kept:Child"), uri("Dropped:Child"))
+            session,
+            "Mutable:Parent",
+            nests=(kept_ref, version_uri(session, dropped)),
         )
         assert edges(session, parent) == {kept.id, dropped.id}
 
-        parent.data = profile("Mutable:Parent", (uri("Kept:Child"), uri("Added:Child")))
-        session.commit()
+        edit(session, parent, "Mutable:Parent", (kept_ref, version_uri(session, added)))
 
         assert edges(session, parent) == {kept.id, added.id}
 
@@ -191,10 +342,12 @@ def test_a_reference_naming_nothing_stored_records_no_edge(
 ):
     """One of 161 edges on stage resolves to nothing. It must not raise."""
     with pg_session() as session:
-        parent = add(session, "Haunted:Parent", nests=(uri("Ghost"),))
+        ghost = f"{mint()}/version/1"
+        parent = add(session, "Haunted:Parent", nests=(ghost,))
 
         assert edges(session, parent) == set()
         assert parent.children == []
+        assert resolve_ref(session, ghost) is None
 
 
 def test_a_reference_to_a_work_records_no_edge(pg_session: sessionmaker[Session]):
@@ -207,11 +360,19 @@ def test_a_reference_to_a_work_records_no_edge(pg_session: sessionmaker[Session]
 
 
 def test_a_profile_naming_itself_is_not_nested(pg_session: sessionmaker[Session]):
-    """The CHECK constraint forbids the row, so it is never offered one."""
-    with pg_session() as session:
-        looping = add(session, "Self:Loop", nests=(uri("Self:Loop"),))
+    """The CHECK constraint forbids the row, so it is never offered one.
 
+    Covers both forms, since a profile can only name its own version once it
+    has been saved.
+    """
+    with pg_session() as session:
+        looping = add(session, "Self:Loop")
+        edit(session, looping, "Self:Loop", (looping.uri,))
         assert edges(session, looping) == set()
+
+        edit(session, looping, "Self:Loop", (version_uri(session, looping),))
+        assert edges(session, looping) == set()
+
         assert looping.parents == []
         assert looping.is_nested is False
 
@@ -220,7 +381,7 @@ def test_is_nested_filters_in_sql(pg_session: sessionmaker[Session]):
     """select(...).where(~Profile.is_nested) is how the API excludes nested profiles."""
     with pg_session() as session:
         child = add(session, "Filter:Child")
-        parent = add(session, "Filter:Parent", nests=(uri("Filter:Child"),))
+        parent = add(session, "Filter:Parent", nests=(version_uri(session, child),))
 
         nested: set[int] = set(
             session.scalars(select(Profile.id).where(Profile.is_nested))
@@ -247,6 +408,16 @@ def test_is_nested_is_not_carried_by_an_ordinary_query(
     assert "EXISTS" in str(select(Profile).where(~Profile.is_nested))
 
 
+def test_resolve_ref_names_the_profile_for_either_form(
+    pg_session: sessionmaker[Session],
+):
+    with pg_session() as session:
+        child = add(session, "Resolved:Child")
+
+        assert resolve_ref(session, child.uri) is child
+        assert resolve_ref(session, version_uri(session, child)) is child
+
+
 def test_saving_does_not_rewrite_the_stored_document(
     pg_session: sessionmaker[Session],
 ):
@@ -256,7 +427,7 @@ def test_saving_does_not_rewrite_the_stored_document(
     dict it is handed.
     """
     with pg_session() as session:
-        saved = Profile(uri=uri("Untouched"), data={"label": "unchanged"})
+        saved = Profile(uri=mint(), data={"label": "unchanged"})
         session.add(saved)
         session.commit()
 
@@ -281,13 +452,14 @@ def test_a_compacted_document_yields_no_edges(pg_session: sessionmaker[Session])
     context on the way in like every other resource.
     """
     with pg_session() as session:
-        add(session, "Compact:Child")
+        child = add(session, "Compact:Child")
+        at = mint()
         parent = Profile(
-            uri=uri("Compact:Parent"),
+            uri=at,
             data={
                 "@context": {"sinopia": SINOPIA},
-                "@id": uri("Compact:Parent"),
-                "sinopia:hasResourceTemplateId": {"@id": uri("Compact:Child")},
+                "@id": at,
+                "sinopia:hasResourceTemplateId": {"@id": version_uri(session, child)},
             },
         )
         session.add(parent)
@@ -304,7 +476,7 @@ def test_a_save_that_does_not_touch_data_leaves_the_edges_alone(
     """The has_changes guard: relinking a resource must not re-derive nesting."""
     with pg_session() as session:
         child = add(session, "Stable:Child")
-        parent = add(session, "Stable:Parent", nests=(uri("Stable:Child"),))
+        parent = add(session, "Stable:Parent", nests=(version_uri(session, child),))
         before: set[int] = set(
             session.scalars(
                 select(ProfileRelation.id).where(
@@ -314,7 +486,7 @@ def test_a_save_that_does_not_touch_data_leaves_the_edges_alone(
         )
         assert len(before) == 1
 
-        parent.uri = uri("Stable:Parent:Renamed")
+        parent.uri = mint()
         session.commit()
 
         after: set[int] = set(
@@ -356,11 +528,12 @@ def test_a_reference_written_as_a_literal_records_no_edge(
     """
     with pg_session() as session:
         child = add(session, "Literal:Child")
+        at = mint()
         parent = Profile(
-            uri=uri("Literal:Parent"),
+            uri=at,
             data=[
                 {
-                    "@id": uri("Literal:Parent"),
+                    "@id": at,
                     f"{SINOPIA}hasResourceTemplateId": [{"@value": "Literal:Child"}],
                 }
             ],
@@ -383,12 +556,13 @@ def test_a_profile_whose_context_would_need_fetching_still_saves(
     used to persist.
     """
     with pg_session() as session:
+        at = mint()
         data = {
             "@context": "https://example.invalid/context.jsonld",
-            "@id": uri("Remote:Parent"),
-            "sinopia:hasResourceTemplateId": {"@id": uri("Remote:Child")},
+            "@id": at,
+            "sinopia:hasResourceTemplateId": {"@id": f"{mint()}/version/1"},
         }
-        parent = Profile(uri=uri("Remote:Parent"), data=data)
+        parent = Profile(uri=at, data=data)
         session.add(parent)
         session.commit()
 
@@ -402,20 +576,17 @@ def test_a_profile_whose_data_is_not_json_ld_still_saves(
 ):
     """Unreadable data costs the nesting, not the save."""
     with pg_session() as session:
-        for name, data in (
-            ("Bad:Context", {"@context": 5, "@id": "x"}),
-            ("Bad:Nodes", [1, 2, 3]),
-            (
-                "Bad:Language",
-                [
-                    {
-                        "@id": "x",
-                        f"{SINOPIA}hasResourceId": [{"@value": "v", "@language": 9}],
-                    }
-                ],
-            ),
+        for data in (
+            {"@context": 5, "@id": "x"},
+            [1, 2, 3],
+            [
+                {
+                    "@id": "x",
+                    f"{SINOPIA}hasResourceId": [{"@value": "v", "@language": 9}],
+                }
+            ],
         ):
-            saved = Profile(uri=uri(name), data=data)
+            saved = Profile(uri=mint(), data=data)
             session.add(saved)
             session.commit()
 
@@ -434,16 +605,15 @@ def test_moving_a_child_from_one_parent_to_another(pg_session: sessionmaker[Sess
     """
     with pg_session() as session:
         child = add(session, "Moving:Child")
-        old_parent = add(session, "Old:Parent", nests=(uri("Moving:Child"),))
+        ref = version_uri(session, child)
+        old_parent = add(session, "Old:Parent", nests=(ref,))
         new_parent = add(session, "New:Parent")
         assert [p.id for p in child.parents] == [old_parent.id]
 
-        new_parent.data = profile("New:Parent", (uri("Moving:Child"),))
-        session.commit()
+        edit(session, new_parent, "New:Parent", (ref,))
         assert {p.id for p in child.parents} == {old_parent.id, new_parent.id}
 
-        old_parent.data = profile("Old:Parent")
-        session.commit()
+        edit(session, old_parent, "Old:Parent")
         assert [p.id for p in child.parents] == [new_parent.id]
         assert edges(session, old_parent) == set()
         assert edges(session, new_parent) == {child.id}
@@ -458,14 +628,15 @@ def test_updating_a_child_does_not_change_who_nests_it(
     is the child belong to whoever asserted them, so editing the child leaves
     them alone -- otherwise a cataloger editing a nested profile would silently
     orphan it from its parents.
+
+    The parent keeps naming the child's older version, which still resolves.
     """
     with pg_session() as session:
         child = add(session, "Edited:Child")
-        parent = add(session, "Unaware:Parent", nests=(uri("Edited:Child"),))
+        parent = add(session, "Unaware:Parent", nests=(version_uri(session, child),))
         assert [p.id for p in child.parents] == [parent.id]
 
-        child.data = profile("Edited:Child", nests=(uri("Some:Other"),))
-        session.commit()
+        edit(session, child, "Edited:Child", (f"{mint()}/version/1",))
 
         assert [p.id for p in child.parents] == [parent.id]
         assert edges(session, parent) == {child.id}
