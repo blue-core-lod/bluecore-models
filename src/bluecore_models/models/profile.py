@@ -1,4 +1,5 @@
 import logging
+import re
 from copy import deepcopy
 from typing import Any, ClassVar
 
@@ -7,15 +8,16 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     UniqueConstraint,
+    and_,
     delete,
     event,
     inspect,
     select,
+    tuple_,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import (
     Mapped,
-    Session,
     column_property,
     mapped_column,
     relationship,
@@ -23,6 +25,7 @@ from sqlalchemy.orm import (
 
 from bluecore_models.models.base import Base
 from bluecore_models.models.resource import ResourceBase
+from bluecore_models.models.version import Version
 from bluecore_models.namespaces import SINOPIA
 from bluecore_models.utils.db import add_version
 from bluecore_models.utils.graph import load_jsonld
@@ -34,6 +37,23 @@ logger = logging.getLogger(__name__)
 # sinopia:hasResourceTemplateId. The predicate says "template" because that is
 # what Sinopia calls these; everything on our side of the line says profile.
 HAS_RESOURCE_TEMPLATE_ID = SINOPIA.hasResourceTemplateId
+
+# A versioned profile URI, {profile uri}/version/{versions.id}, names one
+# unchanging snapshot of a profile. It is the form bluecore_api hands out as a
+# profile's version_uri, and so the form a nesting reference usually takes.
+# The host is left open, as in bluecore_api: the lookup by URI rejects a wrong
+# one.
+VERSION_URI = re.compile(
+    r"(?P<profile_uri>.+/profiles/[0-9a-f-]{36})/version/(?P<version_id>[0-9]+)"
+)
+
+
+def split_version_uri(uri: str) -> tuple[str, int | None]:
+    """A reference as (profile URI, version id), the id None for a plain URI."""
+    match = VERSION_URI.fullmatch(uri)
+    if match is None:
+        return uri, None
+    return match["profile_uri"], int(match["version_id"])
 
 
 def _names_a_remote_context(data: Any) -> bool:
@@ -198,32 +218,57 @@ Profile.is_nested = column_property(
 )
 
 
-def resolve_ref(session: Session, value: str) -> Profile | None:
-    """The Profile a nesting reference names, or None if it names nothing stored.
+def _resolve_child_ids(connection, refs: set[str]) -> dict[str, int]:
+    """The profile id each reference names, leaving out any that name nothing.
 
-    References are profile URIs. A value naming a Work, an Instance or nothing
-    at all resolves to None -- the join table has no way to record it, and the
-    API turns that into a 422 rather than storing a dangling edge.
+    A plain reference names a profile by its URI. A versioned reference names
+    the profile one of its versions belongs to, and only if that version is
+    stored *for that profile*: versions.id is global, so without the
+    resource_id check any version id would resolve under any profile's URI.
+    That is the same rule bluecore_api's resolve_version_uri() enforces.
+
+    The edge is to the profile, not the version, so which version was pinned is
+    not recorded here.
+
+    Core SQL because this runs inside a flush, where only a Connection is
+    available.
     """
-    return session.scalars(select(Profile).where(Profile.uri == value)).first()
+    plain: set[str] = set()
+    versioned: dict[tuple[str, int], str] = {}
+    for ref in refs:
+        profile_uri, version_id = split_version_uri(ref)
+        if version_id is None:
+            plain.add(ref)
+        else:
+            versioned[(profile_uri, version_id)] = ref
 
-
-def _resolve_child_ids(connection, refs: set[str]) -> set[int]:
-    """The profile ids the given references name, skipping any that name nothing.
-
-    Core SQL rather than resolve_ref() because this runs inside a flush, where
-    only a Connection is available.
-    """
-    if not refs:
-        return set()
     profiles = Profile.__table__
     resources = ResourceBase.__table__
-    stmt = (
-        select(profiles.c.id)
-        .select_from(profiles.join(resources, profiles.c.id == resources.c.id))
-        .where(resources.c.uri.in_(refs))
-    )
-    return set(connection.scalars(stmt))
+    versions = Version.__table__
+    stored = profiles.join(resources, profiles.c.id == resources.c.id)
+
+    resolved: dict[str, int] = {}
+    if plain:
+        stmt = (
+            select(resources.c.uri, profiles.c.id)
+            .select_from(stored)
+            .where(resources.c.uri.in_(plain))
+        )
+        for uri, child_id in connection.execute(stmt):
+            resolved[uri] = child_id
+    if versioned:
+        stmt = select(resources.c.uri, versions.c.id, profiles.c.id).select_from(
+            stored.join(
+                versions,
+                and_(
+                    versions.c.resource_id == profiles.c.id,
+                    tuple_(resources.c.uri, versions.c.id).in_(sorted(versioned)),
+                ),
+            )
+        )
+        for uri, version_id, child_id in connection.execute(stmt):
+            resolved[versioned[(uri, version_id)]] = child_id
+    return resolved
 
 
 def sync_profile_relations(connection, profile: Profile) -> None:
@@ -240,7 +285,14 @@ def sync_profile_relations(connection, profile: Profile) -> None:
     session.new and session.dirty on every flush whether or not a Profile is
     involved. Writing the rows directly sidesteps both.
     """
-    child_ids = _resolve_child_ids(connection, profile_refs(profile.data))
+    refs = profile_refs(profile.data)
+    resolved = _resolve_child_ids(connection, refs)
+    # The stale delete below still runs for these: it is what the data now
+    # says. But a reference shape this does not understand would otherwise
+    # show up only as a parent with no edges, which is how #246 stayed hidden.
+    for ref in sorted(refs - resolved.keys()):
+        logger.warning(f"profile {profile.uri}: {ref} names no stored profile")
+    child_ids = set(resolved.values())
     # A profile naming itself is not nested by anything; the CHECK constraint
     # would reject the row, so never offer it one.
     child_ids.discard(profile.id)
