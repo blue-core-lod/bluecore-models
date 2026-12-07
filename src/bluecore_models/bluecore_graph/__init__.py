@@ -26,9 +26,20 @@ afresh on that attempt's session, because another save may have committed the
 same resource meanwhile. Then it writes and links exactly what that resolution
 says. Nothing here decides policy.
 
-A dry run is what a save would do at that moment, not a promise. Applying
-resolves again, so a new resource gets a different UUID from the one a dry run
-showed, and a save that commits in between can change an action.
+resolve_graph() is the dry run: it takes save_graph()'s arguments, builds the
+plan the same way, and resolves it without writing. It is what a save would do
+at that moment, not a promise. Applying resolves again, so a new resource gets a
+different UUID from the one a dry run showed, and a save that commits in between
+can change an action. Its docstring lists what else it can't tell you.
+
+## What callers can rely on
+
+save_graph(), resolve_graph() and BluecoreGraph are the API. A BluecoreGraph's
+resolution is what its last attempt to save resolved, and so what it wrote if it
+committed. Of a Resolution, entries, actions,
+created_uri and render() are supported, with the Entry, Role, Action and Kind
+they use. SavePlan and Resolution's other members are internal, and can change
+without notice.
 
 ## The policy
 
@@ -94,6 +105,7 @@ from bluecore_models.bluecore_graph.policy import (
     RECORD_PREDICATES,
     STUB_STATUS,
     Action,
+    BluecoreGraphError,
     Citation,
     Entry,
     Ingest,
@@ -115,9 +127,9 @@ from bluecore_models.bluecore_graph.save import (
     RETRYABLE_PG_ERRORS,
     SAVE_MAX_ATTEMPTS,
     BluecoreGraph,
-    BluecoreGraphError,
     Resolution,
     SavePlan,
+    resolve_graph,
     save_graph,
 )
 
@@ -149,5 +161,6 @@ __all__ = [
     "SavePlan",
     "Stored",
     "Write",
+    "resolve_graph",
     "save_graph",
 ]
