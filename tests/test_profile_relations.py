@@ -7,13 +7,14 @@ profile's sinopia:hasResourceId, there to make the tests read; it plays no part
 in resolution.
 """
 
+import logging
 from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from bluecore_models.models import Profile, ProfileRelation, Version
-from bluecore_models.models.profile import resolve_ref, split_version_uri
+from bluecore_models.models.profile import split_version_uri
 from bluecore_models.namespaces import SINOPIA
 
 BASE = "https://bcld.info/profiles"
@@ -235,7 +236,7 @@ def test_an_older_version_still_nests_its_profile(
 
 
 def test_a_version_of_another_profile_records_no_edge(
-    pg_session: sessionmaker[Session],
+    pg_session: sessionmaker[Session], caplog
 ):
     """versions.id is global, so the id has to belong to the profile named.
 
@@ -247,10 +248,11 @@ def test_a_version_of_another_profile_records_no_edge(
         _, other_version = split_version_uri(version_uri(session, other))
         mismatched = f"{child.uri}/version/{other_version}"
 
-        parent = add(session, "Wrong:Parent", nests=(mismatched,))
+        with caplog.at_level(logging.WARNING):
+            parent = add(session, "Wrong:Parent", nests=(mismatched,))
 
         assert edges(session, parent) == set()
-        assert resolve_ref(session, mismatched) is None
+        assert f"{mismatched} names no stored profile" in caplog.text
 
 
 def test_a_version_that_is_not_stored_records_no_edge(
@@ -338,16 +340,30 @@ def test_editing_a_parent_adds_and_drops_edges(pg_session: sessionmaker[Session]
 
 
 def test_a_reference_naming_nothing_stored_records_no_edge(
-    pg_session: sessionmaker[Session],
+    pg_session: sessionmaker[Session], caplog
 ):
-    """One of 161 edges on stage resolves to nothing. It must not raise."""
+    """One of 161 edges on stage resolves to nothing. It must not raise.
+
+    It is logged, so the next reference shape that fails to resolve shows up in
+    the logs rather than only as an empty profile_relations.
+    """
     with pg_session() as session:
         ghost = f"{mint()}/version/1"
-        parent = add(session, "Haunted:Parent", nests=(ghost,))
+        with caplog.at_level(logging.WARNING):
+            parent = add(session, "Haunted:Parent", nests=(ghost,))
 
         assert edges(session, parent) == set()
         assert parent.children == []
-        assert resolve_ref(session, ghost) is None
+        assert f"profile {parent.uri}: {ghost} names no stored profile" in caplog.text
+
+
+def test_resolved_references_are_not_logged(pg_session: sessionmaker[Session], caplog):
+    with pg_session() as session:
+        child = add(session, "Quiet:Child")
+        with caplog.at_level(logging.WARNING):
+            add(session, "Quiet:Parent", nests=(child.uri, version_uri(session, child)))
+
+        assert "names no stored profile" not in caplog.text
 
 
 def test_a_reference_to_a_work_records_no_edge(pg_session: sessionmaker[Session]):
@@ -406,16 +422,6 @@ def test_is_nested_is_not_carried_by_an_ordinary_query(
     """deferred, so unrelated profile queries do not pay for the subquery."""
     assert "EXISTS" not in str(select(Profile))
     assert "EXISTS" in str(select(Profile).where(~Profile.is_nested))
-
-
-def test_resolve_ref_names_the_profile_for_either_form(
-    pg_session: sessionmaker[Session],
-):
-    with pg_session() as session:
-        child = add(session, "Resolved:Child")
-
-        assert resolve_ref(session, child.uri) is child
-        assert resolve_ref(session, version_uri(session, child)) is child
 
 
 def test_saving_does_not_rewrite_the_stored_document(

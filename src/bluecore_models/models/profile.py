@@ -18,7 +18,6 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import (
     Mapped,
-    Session,
     column_property,
     mapped_column,
     relationship,
@@ -219,27 +218,8 @@ Profile.is_nested = column_property(
 )
 
 
-def resolve_ref(session: Session, value: str) -> Profile | None:
-    """The Profile a nesting reference names, or None if it names nothing stored.
-
-    References are profile URIs, plain or versioned (see _resolve_child_ids for
-    how a versioned one resolves). A value naming a Work, an Instance or nothing
-    at all resolves to None -- the join table has no way to record it, and the
-    API turns that into a 422 rather than storing a dangling edge.
-    """
-    profile_uri, version_id = split_version_uri(value)
-    stmt = select(Profile).where(Profile.uri == profile_uri)
-    if version_id is not None:
-        stmt = stmt.where(
-            select(Version.id)
-            .where(Version.id == version_id, Version.resource_id == Profile.id)
-            .exists()
-        )
-    return session.scalars(stmt).first()
-
-
-def _resolve_child_ids(connection, refs: set[str]) -> set[int]:
-    """The profile ids the given references name, skipping any that name nothing.
+def _resolve_child_ids(connection, refs: set[str]) -> dict[str, int]:
+    """The profile id each reference names, leaving out any that name nothing.
 
     A plain reference names a profile by its URI. A versioned reference names
     the profile one of its versions belongs to, and only if that version is
@@ -250,45 +230,45 @@ def _resolve_child_ids(connection, refs: set[str]) -> set[int]:
     The edge is to the profile, not the version, so which version was pinned is
     not recorded here.
 
-    Core SQL rather than resolve_ref() because this runs inside a flush, where
-    only a Connection is available.
+    Core SQL because this runs inside a flush, where only a Connection is
+    available.
     """
     plain: set[str] = set()
-    versioned: set[tuple[str, int]] = set()
+    versioned: dict[tuple[str, int], str] = {}
     for ref in refs:
         profile_uri, version_id = split_version_uri(ref)
         if version_id is None:
             plain.add(ref)
         else:
-            versioned.add((profile_uri, version_id))
+            versioned[(profile_uri, version_id)] = ref
 
     profiles = Profile.__table__
     resources = ResourceBase.__table__
     versions = Version.__table__
     stored = profiles.join(resources, profiles.c.id == resources.c.id)
 
-    child_ids: set[int] = set()
+    resolved: dict[str, int] = {}
     if plain:
         stmt = (
-            select(profiles.c.id).select_from(stored).where(resources.c.uri.in_(plain))
+            select(resources.c.uri, profiles.c.id)
+            .select_from(stored)
+            .where(resources.c.uri.in_(plain))
         )
-        child_ids.update(connection.scalars(stmt))
+        for uri, child_id in connection.execute(stmt):
+            resolved[uri] = child_id
     if versioned:
-        stmt = (
-            select(profiles.c.id)
-            .select_from(
-                stored.join(
-                    versions,
-                    and_(
-                        versions.c.resource_id == profiles.c.id,
-                        tuple_(resources.c.uri, versions.c.id).in_(sorted(versioned)),
-                    ),
-                )
+        stmt = select(resources.c.uri, versions.c.id, profiles.c.id).select_from(
+            stored.join(
+                versions,
+                and_(
+                    versions.c.resource_id == profiles.c.id,
+                    tuple_(resources.c.uri, versions.c.id).in_(sorted(versioned)),
+                ),
             )
-            .distinct()
         )
-        child_ids.update(connection.scalars(stmt))
-    return child_ids
+        for uri, version_id, child_id in connection.execute(stmt):
+            resolved[versioned[(uri, version_id)]] = child_id
+    return resolved
 
 
 def sync_profile_relations(connection, profile: Profile) -> None:
@@ -305,7 +285,14 @@ def sync_profile_relations(connection, profile: Profile) -> None:
     session.new and session.dirty on every flush whether or not a Profile is
     involved. Writing the rows directly sidesteps both.
     """
-    child_ids = _resolve_child_ids(connection, profile_refs(profile.data))
+    refs = profile_refs(profile.data)
+    resolved = _resolve_child_ids(connection, refs)
+    # The stale delete below still runs for these: it is what the data now
+    # says. But a reference shape this does not understand would otherwise
+    # show up only as a parent with no edges, which is how #246 stayed hidden.
+    for ref in sorted(refs - resolved.keys()):
+        logger.warning(f"profile {profile.uri}: {ref} names no stored profile")
+    child_ids = set(resolved.values())
     # A profile naming itself is not nested by anything; the CHECK constraint
     # would reject the row, so never offer it one.
     child_ids.discard(profile.id)
