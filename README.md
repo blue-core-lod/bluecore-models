@@ -1,6 +1,10 @@
 # Blue Core Data Models
 The Blue Core Data Models are used in [Blue Core API](https://github.com/blue-core-lod/bluecore_api) 
-and in the [Blue Core Workflows](https://github.com/blue-core-lod/bluecore-workflows) services.  
+and in the [Blue Core Workflows](https://github.com/blue-core-lod/bluecore-workflows) services. 
+
+
+Dependency updates Github Actions are run on Sundays that generates a PR needing manual approval 
+that is done on Mondays immediately followed by deployment to the three Blue Core environments. 
 
 ## 🐳 Run Postgres with Docker
 To run the Postgres with the Blue Core Database, run the following command from this directory:
